@@ -76,6 +76,169 @@ function bindCollapseToggle(shell, isCollapsed, onToggle) {
   syncCollapsedState();
 }
 
+// 条目列表编辑器：用搜索 + 逐条增删替代长文本框，避免条目多时难以查找
+function buildListEditor(items, disabled) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "list-editor";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "list-editor-toolbar";
+
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "list-search";
+  search.placeholder = "搜索条目";
+  search.disabled = disabled;
+
+  const count = document.createElement("span");
+  count.className = "list-count";
+  toolbar.append(search, count);
+
+  const list = document.createElement("div");
+  list.className = "list-items";
+
+  const addRow = document.createElement("div");
+  addRow.className = "list-add";
+
+  const addInput = document.createElement("input");
+  addInput.type = "text";
+  addInput.className = "list-add-input";
+  addInput.placeholder = "输入后回车添加，可粘贴多行批量导入";
+  addInput.disabled = disabled;
+
+  const addButton = document.createElement("button");
+  addButton.type = "button";
+  addButton.className = "ghost-button list-add-button";
+  addButton.textContent = "添加";
+  addButton.disabled = disabled;
+
+  addRow.append(addInput, addButton);
+
+  const valueNode = document.createElement("textarea");
+  valueNode.className = "list-value";
+  valueNode.hidden = true;
+
+  const data = (Array.isArray(items) ? items : []).map((item) => String(item));
+
+  const syncValue = () => {
+    // 换行分隔，沿用 collectFormData 对 list 类型的解析方式
+    valueNode.value = data.join("\n");
+  };
+
+  const visibleEntries = () => {
+    const keyword = search.value.trim().toLowerCase();
+    return data
+      .map((text, index) => ({ text, index }))
+      .filter(({ text }) => !keyword || text.toLowerCase().includes(keyword));
+  };
+
+  const renderCount = () => {
+    count.textContent = search.value.trim()
+      ? `${visibleEntries().length}/${data.length} 条`
+      : `${data.length} 条`;
+  };
+
+  const renderRows = () => {
+    list.innerHTML = "";
+    if (!data.length) {
+      const empty = document.createElement("div");
+      empty.className = "list-empty";
+      empty.textContent = "暂无条目";
+      list.appendChild(empty);
+      renderCount();
+      return;
+    }
+    const entries = visibleEntries();
+    if (!entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "list-empty";
+      empty.textContent = "没有匹配的条目";
+      list.appendChild(empty);
+      renderCount();
+      return;
+    }
+    entries.forEach(({ text, index }) => {
+      const row = document.createElement("div");
+      row.className = "list-row";
+
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "list-row-input";
+      input.value = text;
+      input.disabled = disabled;
+      input.addEventListener("input", () => {
+        data[index] = input.value;
+        syncValue();
+      });
+      input.addEventListener("blur", () => {
+        // 清空后失焦视为删除，避免残留空行
+        if (!input.value.trim()) {
+          data.splice(index, 1);
+          syncValue();
+          renderRows();
+        }
+      });
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "list-row-remove";
+      remove.title = "删除该条目";
+      remove.textContent = "×";
+      remove.disabled = disabled;
+      remove.addEventListener("click", () => {
+        data.splice(index, 1);
+        syncValue();
+        renderRows();
+      });
+
+      row.append(input, remove);
+      list.appendChild(row);
+    });
+    renderCount();
+  };
+
+  const addItems = () => {
+    const incoming = addInput.value
+      .split(/[\n\r]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (!incoming.length) {
+      return;
+    }
+    incoming.forEach((item) => {
+      if (!data.includes(item)) {
+        data.push(item);
+      }
+    });
+    addInput.value = "";
+    syncValue();
+    renderRows();
+  };
+
+  search.addEventListener("input", renderRows);
+  addButton.addEventListener("click", addItems);
+  addInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addItems();
+    }
+  });
+  addInput.addEventListener("paste", (event) => {
+    const text = event.clipboardData?.getData("text") || "";
+    // 粘贴多行内容时直接批量导入（与旧文本框“每行一个条目”保持一致）
+    if (/[\n\r]/.test(text)) {
+      event.preventDefault();
+      addInput.value = text;
+      addItems();
+    }
+  });
+
+  syncValue();
+  renderRows();
+  wrapper.append(toolbar, list, addRow, valueNode);
+  return { wrapper, valueNode };
+}
+
 function buildField(path, key, schema, value, options = {}) {
   const type = schema.type || "string";
   const disabled = isDisabledPath(path, options);
@@ -133,10 +296,10 @@ function buildField(path, key, schema, value, options = {}) {
     return wrapper;
   }
 
-  // 复选框组含多个可点击控件且内层已是 label，外层必须用 div：
-  // label 嵌套 label 是非法 HTML，点击空白/文字会误触发第一个复选框
+  // 复选框组与条目列表都含多个可点击控件，外层必须用 div：
+  // label 嵌套 label / 多个控件是非法或歧义结构，点击空白/文字会误触发第一个控件
   // 传了 options 数组（即使为空）也按复选框组渲染，空选项由调用方注明“暂无可选”
-  const useDivWrapper = type === "list" && Array.isArray(schema.options);
+  const useDivWrapper = type === "list";
   const field = document.createElement(useDivWrapper ? "div" : "label");
   field.className = "field";
   if (type === "bool") {
@@ -235,10 +398,9 @@ function buildField(path, key, schema, value, options = {}) {
       control.appendChild(group);
       input = null;
     } else {
-      input = document.createElement("textarea");
-      input.value = Array.isArray(value) ? value.join("\n") : "";
-      input.placeholder = "每行一个条目，也支持粘贴后分行整理";
-      control.appendChild(input);
+      const editor = buildListEditor(value, disabled);
+      control.appendChild(editor.wrapper);
+      input = editor.valueNode;
     }
   } else {
     const multiline =

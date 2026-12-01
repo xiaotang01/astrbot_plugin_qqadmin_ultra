@@ -16,6 +16,28 @@ from .decision import (
 from .state import PENDING_DEFAULT_DAYS, JoinState, pending_ttl_secs
 
 
+def member_info_is_valid(info, uid: str) -> bool:
+    """校验 get_group_member_info 的返回是否代表真实群成员。
+
+    部分协议端（如 SnowLuma）对非成员也会返回字段齐全但昵称为空的对象，
+    因此不能只看返回值是否为空，需要校验 QQ 号与昵称是否有效。
+    """
+    if not isinstance(info, dict):
+        return False
+    data = info.get("data")
+    if isinstance(data, dict):
+        info = data
+    if not info:
+        return False
+    member_uid = str(info.get("user_id") or "").strip()
+    if member_uid and member_uid != uid:
+        return False
+    nickname = str(
+        info.get("card") or info.get("nickname") or info.get("nick") or ""
+    ).strip()
+    return bool(nickname)
+
+
 class JoinReviewer:
     """进群审核判定：白/黑名单、群满、多群、等级、关键词、次数上限。"""
 
@@ -98,7 +120,8 @@ class JoinReviewer:
                     )
             except Exception:
                 return None
-            return uid if info else None
+            # 与多群探测一致：仅昵称有效的返回才算已进群，避免空壳对象误清待审
+            return uid if member_info_is_valid(info, uid) else None
 
         cleared = 0
         for uid in await asyncio.gather(*[_is_member(u) for u in uids]):
@@ -151,7 +174,8 @@ class JoinReviewer:
             except Exception:
                 # 探测失败按“不在该群”处理，不阻断正常审核
                 return None
-            return name if info else None
+            # 部分协议端对非成员返回空壳对象，必须校验昵称后再判定已在群
+            return name if member_info_is_valid(info, uid) else None
 
         for name in await asyncio.gather(*[_check(item) for item in others]):
             if name:

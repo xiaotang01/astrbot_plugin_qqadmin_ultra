@@ -51,6 +51,8 @@ const els = {
   globalBanWordsDisplay: document.getElementById("globalBanWordsDisplay"),
   builtinBanWordsDisplay: document.getElementById("builtinBanWordsDisplay"),
   builtinBanWordsVersion: document.getElementById("builtinBanWordsVersion"),
+  globalBanWordsSearchInput: document.getElementById("globalBanWordsSearchInput"),
+  builtinBanWordsSearchInput: document.getElementById("builtinBanWordsSearchInput"),
   globalBanWordsBatchInput: document.getElementById("globalBanWordsBatchInput"),
   appendGlobalBanWordsBtn: document.getElementById("appendGlobalBanWordsBtn"),
   overwriteGlobalBanWordsBtn: document.getElementById("overwriteGlobalBanWordsBtn"),
@@ -252,6 +254,18 @@ function updateActiveGroupCard() {
   });
 }
 
+// 列表编辑器内部控件需跟随隐藏字段的禁用态（跟随默认/跟随主群时整体不可编辑）
+function syncListEditorState() {
+  els.groupForm.querySelectorAll(".list-editor").forEach((editor) => {
+    const valueNode = editor.querySelector(".list-value");
+    const readonly = Boolean(valueNode?.disabled);
+    editor.classList.toggle("is-disabled", readonly);
+    editor.querySelectorAll("input, button").forEach((node) => {
+      node.disabled = readonly;
+    });
+  });
+}
+
 // 跟随默认 / 跟随主群两个开关互斥：任一开启时其余字段全部置灰
 function applyFollowStates() {
   if (!currentGroup) {
@@ -274,6 +288,7 @@ function applyFollowStates() {
     field.classList.toggle("is-disabled", disabled);
   });
   applyJoinSingleStates();
+  syncListEditorState();
 }
 
 function buildJoinSingleSchema(rawSchema, groupPayload) {
@@ -937,18 +952,34 @@ function renderItemList({ container, items, emptyText, checkClass = "", actionLa
 
 function renderGlobalBanWords() {
   els.builtinBanWordsVersion.textContent = `当前版本：${globalBanWordsData.builtin_version || "未知"}`;
+  const globalAll = globalBanWordsData.global || [];
+  const builtinAll = globalBanWordsData.builtin || [];
+  const keywordOf = (input) => input?.value.trim().toLowerCase() || "";
+  const filterWords = (words, keyword) =>
+    keyword
+      ? words.filter((word) => String(word).toLowerCase().includes(keyword))
+      : words;
+  const globalKeyword = keywordOf(els.globalBanWordsSearchInput);
+  const builtinKeyword = keywordOf(els.builtinBanWordsSearchInput);
+  const globalShown = filterWords(globalAll, globalKeyword);
+  const builtinShown = filterWords(builtinAll, builtinKeyword);
+  const countText = (all, shown, keyword) =>
+    keyword ? `共 ${all.length} 个 · 筛选出 ${shown.length} 个` : "";
+
   renderItemList({
     container: els.globalBanWordsDisplay,
-    items: globalBanWordsData.global || [],
-    emptyText: "当前全局禁词为空。",
+    items: globalShown,
+    emptyText: globalKeyword ? "没有匹配的全局禁词。" : "当前全局禁词为空。",
+    countText: countText(globalAll, globalShown, globalKeyword),
     checkClass: "global-ban-word-check",
     actionLabel: "删除",
     onAction: (word) => removeGlobalBanWord(word),
   });
   renderItemList({
     container: els.builtinBanWordsDisplay,
-    items: globalBanWordsData.builtin || [],
-    emptyText: "所有内置禁词均已导入。",
+    items: builtinShown,
+    emptyText: builtinKeyword ? "没有匹配的内置禁词。" : "所有内置禁词均已导入。",
+    countText: countText(builtinAll, builtinShown, builtinKeyword),
     checkClass: "builtin-ban-word-check",
     actionLabel: "导入",
     onAction: (word) => importBuiltinBanWord(word),
@@ -1289,6 +1320,14 @@ function bindEvents() {
       renderGlobalList();
     }, 150);
   });
+
+  let banWordsSearchTimer = null;
+  const onBanWordsSearch = () => {
+    clearTimeout(banWordsSearchTimer);
+    banWordsSearchTimer = setTimeout(renderGlobalBanWords, 150);
+  };
+  els.globalBanWordsSearchInput?.addEventListener("input", onBanWordsSearch);
+  els.builtinBanWordsSearchInput?.addEventListener("input", onBanWordsSearch);
 
   els.groupForm.addEventListener("input", markFormDirty);
   els.groupForm.addEventListener("change", markFormDirty);

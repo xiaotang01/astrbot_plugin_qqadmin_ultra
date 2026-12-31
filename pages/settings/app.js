@@ -584,7 +584,12 @@ async function persistGroupConfig(groupId, options = {}) {
   if (refreshList) {
     await refreshGroupsListOnly();
   }
-  if (successMessage) {
+  const notices = Array.isArray(data?.notices)
+    ? data.notices.filter((item) => typeof item === "string" && item.trim())
+    : [];
+  if (notices.length) {
+    notices.forEach((message) => showToast(message, "error"));
+  } else if (successMessage) {
     showToast(successMessage);
   }
   return data;

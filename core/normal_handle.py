@@ -5,6 +5,8 @@
 为空时从 @ 解析。
 """
 
+import re
+
 from astrbot.api import logger
 from astrbot.core.message.components import Reply
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
@@ -12,8 +14,73 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 from ..config import PluginConfig
-from ..data import QQAdminDB, QQAdminGlobalList
-from ..utils import extract_image_url, format_time, get_nickname, get_target_ids
+from ..data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
+from ..data.list_ops import (
+    GLOBAL_SCOPE_NAME,
+    STATUS_EXISTS,
+    STATUS_GLOBAL_EXISTS,
+    STATUS_INVALID,
+    STATUS_UNSUPPORTED_LIST,
+)
+from ..utils import extract_image_url, format_time, get_ats, get_nickname, get_target_ids
+
+_BLOCK_COMMAND_WORDS = {"拉黑", "群拉黑"}
+_BLOCK_COMMAND_PREFIX = re.compile(r"^[/／]?(?:群拉黑|拉黑)(?=$|[@＠\[])")
+
+
+def _strip_block_command_tokens(text: str) -> list[str]:
+    """去掉命令词、@ 片段和引用 CQ 码，返回剩余文本词。"""
+    tokens: list[str] = []
+    for raw in str(text or "").split():
+        token = raw.strip()
+        if not token:
+            continue
+        token = _BLOCK_COMMAND_PREFIX.sub("", token).strip()
+        if not token:
+            continue
+        if token in _BLOCK_COMMAND_WORDS:
+            continue
+        if token.startswith(("@", "＠")):
+            continue
+        if token.startswith(("[CQ:at", "[CQ:reply")):
+            continue
+        tokens.append(token)
+    return tokens
+
+
+def parse_block_command(
+    event: AiocqhttpMessageEvent,
+    target_id: str | int = "",
+    list_name: str = "",
+    programmatic: bool = False,
+) -> tuple[list[str], str]:
+    """解析 拉黑 指令，返回 (目标QQ列表, 名单名)。
+
+    支持：拉黑 @群友 [名单名] / 拉黑 QQ号 [名单名]。
+    - @ 优先作为目标；此时剩余文本整体作为名单名（名单名可以是纯数字）。
+    - 没有 @ 时，第一个纯数字词作为目标 QQ，其余词拼成名单名；因此被踢出群无法 @ 时也能用。
+    - programmatic=True（LLM 工具调用）直接使用传入的 target_id / list_name，不解析消息文本。
+    """
+    if programmatic and str(target_id or "").strip():
+        target = str(target_id).strip()
+        return ([target] if target.isdigit() else []), str(list_name or "").strip()
+
+    ats = get_ats(event)
+    message_text = str(getattr(event, "message_str", "") or "")
+    tokens = _strip_block_command_tokens(message_text)
+
+    if ats:
+        name = " ".join(tokens).strip() or str(list_name or "").strip()
+        return ats, name
+
+    target = ""
+    name_tokens: list[str] = []
+    for token in tokens:
+        if not target and token.isdigit():
+            target = token
+        else:
+            name_tokens.append(token)
+    return ([target] if target else []), " ".join(name_tokens).strip()
 
 
 class NormalHandle:
@@ -22,10 +89,12 @@ class NormalHandle:
         config: PluginConfig,
         db: QQAdminDB,
         global_list: QQAdminGlobalList,
+        list_ops: QQAdminListOps | None = None,
     ):
         self.cfg = config
         self.db = db
         self.global_list = global_list
+        self.list_ops = list_ops or QQAdminListOps(config, db, global_list)
 
     async def set_group_ban(
         self,
@@ -133,26 +202,102 @@ class NormalHandle:
                 results.append(f"用户[{tid}]踢出失败")
         return "\n".join(results) if results else "未指定要踢出的用户"
 
-    async def set_group_block(self, event: AiocqhttpMessageEvent, target_id: str | int = ""):
-        tids = [target_id] if target_id else get_target_ids(event)
-        results = []
-        for tid in tids:
+    @staticmethod
+    def _format_block_result(
+        tid: str,
+        target_name: str,
+        result: dict,
+        kicked: bool,
+        owner: str,
+        gid: str,
+    ) -> str:
+        status = result.get("status")
+        scope = result.get("scope", "default")
+        name = result.get("name") or ""
+        who = f"【{tid}-{target_name}】"
+
+        if status == STATUS_INVALID:
+            return f"用户[{tid}]不是有效的QQ号"
+        if status == STATUS_UNSUPPORTED_LIST:
+            msg = f"不支持自定义名单「{name}」，名单名请留空（当前群黑名单）或填写“全局”（全局黑名单）"
+            return msg + ("（已踢出本群）" if kicked else "")
+        if status == STATUS_GLOBAL_EXISTS:
+            msg = f"该账号已被加入全局黑名单，无需重复添加：{who}"
+            return msg + ("（已踢出本群）" if kicked else "")
+        if status == STATUS_EXISTS:
+            if scope == "global":
+                msg = f"{who}已在全局黑名单中，无需重复添加"
+            else:
+                msg = f"{who}已在{'主群' if owner != gid else '本群'}黑名单中"
+            return msg + ("（已踢出本群）" if kicked else "")
+
+        if scope == "global":
+            target_label = "全局黑名单"
+        else:
+            target_label = f"主群({owner})的黑名单" if owner != gid else "本群黑名单"
+
+        if kicked:
+            return f"已将{who}踢出本群并加入{target_label}"
+        return f"已将{who}加入{target_label}（未能在群内踢出，可能已不在群）"
+
+    async def set_group_block(
+        self,
+        event: AiocqhttpMessageEvent,
+        target_id: str | int = "",
+        list_name: str = "",
+        programmatic: bool = False,
+    ):
+        """拉黑 @群友/QQ号 [全局]：踢出并写入黑名单。
+
+        不填名单名：只写当前群（跟随主群则为主群）黑名单，不写全局黑名单（与「全局黑名单」开关无关）；
+        填“全局”：写全局黑名单；不再支持其他自定义名单名。
+        """
+        tids, resolved_list = parse_block_command(
+            event, target_id=target_id, list_name=list_name, programmatic=programmatic
+        )
+        if not tids:
+            return "请指定要拉黑的用户，格式：拉黑 @群友 [全局] 或 拉黑 QQ号 [全局]"
+        if resolved_list and resolved_list != GLOBAL_SCOPE_NAME:
+            return (
+                f"不支持自定义名单「{resolved_list}」，"
+                "名单名请留空（当前群黑名单）或填写“全局”（全局黑名单）"
+            )
+
+        gid = str(event.get_group_id())
+        owner = self.list_ops.owner_of(gid)
+        results: list[str] = []
+        for raw_tid in tids:
+            tid = str(raw_tid).strip()
+            if not tid.isdigit():
+                results.append(f"用户[{tid}]不是有效的QQ号")
+                continue
+            target_name = tid
             try:
                 target_name = await get_nickname(event, user_id=tid)
+            except Exception:
+                pass
+
+            # 踢人尽力而为：对方已被踢出/不在群时踢出接口会失败，但拉黑名单仍应成功写入
+            kicked = False
+            try:
                 await event.bot.set_group_kick(
-                    group_id=int(event.get_group_id()),
+                    group_id=int(gid),
                     user_id=int(tid),
                     reject_add_request=True,
                 )
-                gid = event.get_group_id()
-                if await self.db.get(gid, "use_global_block", False):
-                    self.global_list.add("block", tid)
-                else:
-                    await self.db.add(gid, "block_ids", str(tid))
-                results.append(f"已将【{tid}-{target_name}】踢出本群并拉黑!")
+                kicked = True
+            except Exception as e:
+                logger.warning(f"踢出用户{tid}失败（仍继续写入黑名单）: {e}")
+
+            try:
+                result = await self.list_ops.add_to_block(gid, tid, resolved_list)
             except Exception as e:
                 logger.warning(f"拉黑用户{tid}失败: {e}")
-                results.append(f"用户[{tid}]拉黑失败")
+                results.append(f"用户[{tid}]拉黑失败：{e}")
+                continue
+            results.append(
+                self._format_block_result(tid, target_name, result, kicked, owner, gid)
+            )
         return "\n".join(results) if results else "未指定要拉黑的用户"
 
     async def set_group_admin(self, event: AiocqhttpMessageEvent, enable: bool):

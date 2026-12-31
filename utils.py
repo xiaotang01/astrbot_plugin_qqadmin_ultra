@@ -55,18 +55,36 @@ async def get_nickname(event: AiocqhttpMessageEvent, user_id: int | str) -> str:
     return nickname or uid
 
 
+def merge_id_lists(*groups) -> list:
+    """按传入顺序合并多个名单并去重（靠前的名单优先级更高）。"""
+    result = []
+    seen = set()
+    for group in groups:
+        for item in group or []:
+            uid = str(item).strip()
+            if uid and uid not in seen:
+                seen.add(uid)
+                result.append(uid)
+    return result
+
+
 async def resolve_allow_ids(db, global_list, gid: str) -> list:
-    """取本群进群白名单（全局开关开启时返回全局白名单）"""
+    """取本群生效的进群白名单：全局开关开启时全局优先，再拼接本群名单。"""
+    group_ids = [str(uid) for uid in await db.get(gid, "allow_ids", [])]
     if await db.get(gid, "use_global_allow", False):
-        return list(global_list.get("allow"))
-    return await db.get(gid, "allow_ids", [])
+        return merge_id_lists(global_list.get("allow"), group_ids)
+    return merge_id_lists(group_ids)
 
 
 async def resolve_block_ids(db, global_list, gid: str) -> list:
-    """取本群进群黑名单（全局开关开启时返回全局黑名单）"""
+    """取本群生效的进群黑名单：全局开关开启时全局优先，再拼接本群名单。
+
+    跟随主群归属与完整名单解析由 QQAdminListOps.resolve_block 统一处理。
+    """
+    group_ids = [str(uid) for uid in await db.get(gid, "block_ids", [])]
     if await db.get(gid, "use_global_block", False):
-        return list(global_list.get("block"))
-    return await db.get(gid, "block_ids", [])
+        return merge_id_lists(global_list.get("block"), group_ids)
+    return merge_id_lists(group_ids)
 
 
 def get_ats(event: AiocqhttpMessageEvent) -> list[str]:

@@ -25,10 +25,15 @@ def pending_ttl_secs(value: object) -> float:
 
 # 待审批登记落盘文件名：重启后恢复，避免未决申请丢失
 PENDING_FILE = "join_pending.json"
+# 入群时间记录落盘文件名：重启后仍能计算“入群多久后属于正常退群”
+JOIN_TIMES_FILE = "join_times.json"
+# 入群时间保留上限（秒）：只防无限增长，远大于面板允许设置的最长宽限（30 天）
+JOIN_TIME_MAX_AGE = 90 * 86400
+JOIN_TIME_MAX_ENTRIES = 5000
 
 
 class JoinState:
-    """进群模块的运行时状态：失败计数、待审批登记、跨群申请记录。"""
+    """进群模块的运行时状态：失败计数、待审批登记、跨群申请记录、入群时间。"""
 
     def __init__(self, data_dir: Path | None = None):
         # 进群尝试计数：{群_QQ: 次数}，带 24h 过期
@@ -39,6 +44,11 @@ class JoinState:
         self._pending_path = (data_dir / PENDING_FILE) if data_dir is not None else None
         if self._pending_path is not None:
             self._load_pending()
+        # 入群时间：{群_QQ: 入群时间戳}，退群拉黑宽限判定用，落盘重启可恢复
+        self.join_times: dict[str, float] = {}
+        self._join_times_path = (data_dir / JOIN_TIMES_FILE) if data_dir is not None else None
+        if self._join_times_path is not None:
+            self._load_join_times()
         # 跨群申请记录：{uid: {gid: {flag, ts, name}}}，用于多群同时申请判定
         self.applied: dict[str, dict[str, dict]] = {}
 
@@ -157,6 +167,62 @@ class JoinState:
         if len(self.pending) > 200:
             self._drop_stale(time.time())
         self._save_pending()
+
+    # ============================== 入群时间（退群宽限） ==============================
+
+    @staticmethod
+    def _join_key(gid: str, uid: str) -> str:
+        return f"{gid}_{uid}"
+
+    def _load_join_times(self) -> None:
+        if self._join_times_path is None:
+            return
+        try:
+            if not self._join_times_path.exists():
+                return
+            data = json.loads(self._join_times_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        self.join_times = {
+            str(k): float(v)
+            for k, v in data.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and now - float(v) < JOIN_TIME_MAX_AGE
+        }
+
+    def _save_join_times(self) -> None:
+        """写透落盘；IO 失败不影响进群/退群主流程。"""
+        if self._join_times_path is None:
+            return
+        try:
+            self._join_times_path.parent.mkdir(parents=True, exist_ok=True)
+            self._join_times_path.write_text(
+                json.dumps(self.join_times, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def record_join(self, gid: str, uid: str, now: float | None = None) -> None:
+        """记录进群时间（同一群同一人重复进群会刷新为最近一次）。"""
+        now = time.time() if now is None else now
+        expiry = now - JOIN_TIME_MAX_AGE
+        for key in [k for k, ts in self.join_times.items() if ts < expiry]:
+            self.join_times.pop(key, None)
+        if len(self.join_times) >= JOIN_TIME_MAX_ENTRIES:
+            oldest = sorted(self.join_times.items(), key=lambda item: item[1])
+            for key, _ in oldest[: len(self.join_times) - JOIN_TIME_MAX_ENTRIES + 1]:
+                self.join_times.pop(key, None)
+        self.join_times[self._join_key(gid, uid)] = now
+        self._save_join_times()
+
+    def join_time(self, gid: str, uid: str) -> float | None:
+        return self.join_times.get(self._join_key(gid, uid))
+
+    def drop_join_time(self, gid: str, uid: str) -> None:
+        if self.join_times.pop(self._join_key(gid, uid), None) is not None:
+            self._save_join_times()
 
     def register_application(self, uid: str, gid: str, flag: str, name: str):
         """登记一次进群申请，并清理过期记录。"""

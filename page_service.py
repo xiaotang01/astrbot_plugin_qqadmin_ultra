@@ -20,7 +20,7 @@ from .config import PluginConfig
 from .core.banpro import BanproHandle
 from .core.join.approve import JoinApprover
 from .core.join.state import PENDING_DEFAULT_DAYS, JoinState, pending_ttl_secs
-from .data import QQAdminDB, QQAdminGlobalList
+from .data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
 from .group_cache import QQGroupInfoCache
 from .permission import perm_manager
 from .utils import parse_bool
@@ -41,11 +41,13 @@ class QQAdminPageService:
         banpro: BanproHandle,
         join_state: JoinState | None = None,
         context=None,
+        list_ops: QQAdminListOps | None = None,
     ):
         self.cfg = cfg
         self.db = db
         self.group_cache = group_cache
         self.global_list = global_list
+        self.list_ops = list_ops or QQAdminListOps(cfg, db, global_list)
         self.banpro = banpro
         self.join_state = join_state
         self.context = context
@@ -208,6 +210,34 @@ class QQAdminPageService:
             return False
         return self.db.single_group_state()["locks"].get(group_id) == master
 
+    def _strip_global_duplicates(self, config: dict[str, Any]) -> list[str]:
+        """保存群名单时，全局名单里已有的账号只保留在全局名单，并返回提示文案。
+
+        不论全局开关是否开启都移除本群副本（全局名单成员是唯一归属）；
+        开启开关时同时完成“重复项自动合并到全局名单”。
+        """
+        notices: list[str] = []
+        checks = (
+            ("allow_ids", "白名单", "allow", "use_global_allow"),
+            ("block_ids", "黑名单", "block", "use_global_block"),
+        )
+        for field, label, kind, toggle in checks:
+            items = [str(uid) for uid in (config.get(field) or [])]
+            if not items:
+                continue
+            global_items = set(self.global_list.get(kind))
+            duplicates = [uid for uid in items if uid in global_items]
+            if not duplicates:
+                continue
+            config[field] = [uid for uid in items if uid not in global_items]
+            names = "、".join(duplicates[:10]) + (" 等" if len(duplicates) > 10 else "")
+            who = "以下账号" if len(duplicates) > 1 else "该账号"
+            if config.get(toggle):
+                notices.append(f"{who}已被加入全局{label}，无需重复添加（已自动合并到全局名单）：{names}")
+            else:
+                notices.append(f"{who}已被加入全局{label}，无需重复添加：{names}")
+        return notices
+
     async def update_group_config(self, group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if str(group_id).strip() == DEFAULT_GROUP_ID:
             return await self.update_default_group_config(payload)
@@ -224,6 +254,7 @@ class QQAdminPageService:
         )
         follow_default = bool(sanitized.pop(FOLLOW_DEFAULT_KEY, True))
         master_id = self.db.single_group_state()["locks"].get(group_id)
+        notices: list[str] = []
         if follow_default:
             await self.db.follow_default(group_id)
             await self._sync_master_followers(group_id, None, set(), previous_members)
@@ -233,6 +264,7 @@ class QQAdminPageService:
             await self._sync_master_followers(group_id, None, set(), previous_members)
         else:
             sanitized = self._normalize_single_group_config(group_id, sanitized)
+            notices = self._strip_global_duplicates(sanitized)
             await self.db.replace_group(group_id, sanitized)
             new_members = set()
             if sanitized.get("join_single_group"):
@@ -259,6 +291,7 @@ class QQAdminPageService:
             },
             "is_default_group": False,
             "join_single": self.join_single_state(),
+            "notices": notices,
         }
 
     async def reset_group_config(self, group_id: str) -> dict[str, Any]:
@@ -293,21 +326,22 @@ class QQAdminPageService:
         sanitized.pop(FOLLOW_DEFAULT_KEY, None)
         # 同类型群聊是单群概念，不写入全局模板（全局开启即所有群同类型）
         sanitized.pop("join_single_groups", None)
+        notices = self._strip_global_duplicates(sanitized)
         self._apply_group_level_updates(sanitized)
         self.db.default_cfg = self.cfg.build_group_default_config()
         self.cfg.refresh_runtime_settings()
         self.cfg.save_config()
         self.group_cache.invalidate()
-        return self.get_default_group_config()
+        result = self.get_default_group_config()
+        result["notices"] = notices
+        return result
 
     async def get_global_lists(self) -> dict[str, list[str]]:
-        return {name: self.global_list.get(name) for name in ("allow", "block")}
+        return {name: self.list_ops.global_items(name) for name in ("allow", "block")}
 
     async def update_global_list(self, list_type: str, items: list[str]) -> list[str]:
-        if not isinstance(items, list):
-            raise ValueError("items must be a list")
-        cleaned = [str(item).strip() for item in items if str(item).strip().isdigit()]
-        return self.global_list.set(list_type, cleaned)
+        """覆写全局名单：加入全局的账号同步从各群名单/默认模板移除（合并去重）。"""
+        return await self.list_ops.set_global_list(list_type, items)
 
     async def get_global_ban_words(self) -> dict[str, list[str]]:
         return {

@@ -3,8 +3,7 @@ import time
 
 from astrbot.api import logger
 
-from ...data import QQAdminDB, QQAdminGlobalList
-from ...utils import resolve_allow_ids, resolve_block_ids
+from ...data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
 from .decision import (
     EFFECT_BLOCK,
     EFFECT_CLEAR_FAIL,
@@ -47,9 +46,11 @@ class JoinReviewer:
         global_list: QQAdminGlobalList,
         group_cache,
         state: JoinState,
+        list_ops: QQAdminListOps | None = None,
     ):
         self.db = db
         self.global_list = global_list
+        self.list_ops = list_ops or QQAdminListOps(None, db, global_list)
         self._group_cache = group_cache
         self.state = state
 
@@ -183,11 +184,8 @@ class JoinReviewer:
         return None
 
     async def add_to_block(self, gid: str, uid: str):
-        """向群黑名单或全局黑名单添加用户（根据 use_global_block 判断）"""
-        if await self.db.get(gid, "use_global_block", False):
-            self.global_list.add("block", uid)
-        else:
-            await self.db.add(gid, "block_ids", uid)
+        """向群黑名单或全局黑名单添加用户（统一走 QQAdminListOps：跟随主群写入主群并合并去重）"""
+        await self.list_ops.add_auto_block(gid, uid)
 
     async def _load_snapshot(self, gid: str, uid: str, client=None) -> GroupJoinSnapshot:
         """一次加载判定所需的全部输入（含条件 IO：开关关闭时不触发网络探测）。"""
@@ -229,8 +227,8 @@ class JoinReviewer:
             join_single_group=apply_single,
             other_group=other,
             earlier_group=earlier,
-            allow_ids=await resolve_allow_ids(self.db, self.global_list, gid),
-            block_ids=await resolve_block_ids(self.db, self.global_list, gid),
+            allow_ids=await self.list_ops.resolve_allow(gid),
+            block_ids=await self.list_ops.resolve_block(gid),
             join_min_level=await self.db.get(gid, "join_min_level", 8),
             join_no_match_msg=await self.db.get(gid, "join_no_match_msg", False),
             join_reject_words=await self.db.get(gid, "join_reject_words", []),

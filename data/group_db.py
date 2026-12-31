@@ -291,6 +291,50 @@ class QQAdminDB:
             lst.append(value)
             await self.set(gid, field, lst)
 
+    async def remove_values(self, gid: str, field: str, values) -> bool:
+        """从显式群记录（主群/独立群）的列表字段移除给定值；不创建记录、不动默认模板。"""
+        remove = {str(value) for value in values}
+        if not remove:
+            return False
+        async with self._write_lock:
+            record = self._cache.get(gid)
+            if not isinstance(record, dict):
+                return False
+            current = record.get(field)
+            if not isinstance(current, list):
+                return False
+            kept = [item for item in current if str(item) not in remove]
+            if len(kept) == len(current):
+                return False
+            record[field] = kept
+            await self._save_to_db(gid, record)
+            return True
+
+    async def sync_followers_of(self, master_id: str) -> int:
+        """把主群当前快照同步给生效中的跟随群（运行期直接改写主群名单后调用）。
+
+        与面板保存不同，这里只覆盖跟随群整份配置，不处理“移出同类型”的解除跟随；
+        返回实际同步的跟随群数量。
+        """
+        master_id = str(master_id)
+        if self.is_group_follow_default(master_id) or not isinstance(self._cache.get(master_id), dict):
+            return 0
+        members = set(self.single_group_state().get("masters", {}).get(master_id, []))
+        if not members:
+            return 0
+        snapshot = self.get_group_snapshot(master_id)
+        synced = 0
+        for gid in sorted(members):
+            if gid == master_id or self.follow_master_of(gid) != master_id:
+                continue
+            data = copy.deepcopy(snapshot)
+            data["join_single_group"] = False
+            data["join_single_groups"] = []
+            data[self.FOLLOW_MASTER_MARKER] = master_id
+            await self.replace_group(gid, data)
+            synced += 1
+        return synced
+
     # ============================== 删除群配置 ==============================
 
     async def delete_group(self, gid: str):

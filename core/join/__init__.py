@@ -3,7 +3,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 from ...config import PluginConfig
-from ...data import QQAdminDB, QQAdminGlobalList
+from ...data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
 from .approve import JoinApprover
 from .events import JoinEvents
 from .review import JoinReviewer
@@ -19,11 +19,15 @@ class JoinHandle:
         db: QQAdminDB,
         global_list: QQAdminGlobalList,
         group_cache,
+        list_ops: QQAdminListOps | None = None,
     ):
         self.state = JoinState(config.data_dir)
-        self.reviewer = JoinReviewer(db, global_list, group_cache, self.state)
+        self.list_ops = list_ops or QQAdminListOps(config, db, global_list)
+        self.reviewer = JoinReviewer(db, global_list, group_cache, self.state, list_ops=self.list_ops)
         self.approver = JoinApprover(self.state)
-        self.events = JoinEvents(config, db, global_list, group_cache, self.state, self.reviewer)
+        self.events = JoinEvents(
+            config, db, global_list, group_cache, self.state, self.reviewer, list_ops=self.list_ops
+        )
 
     # ---------处理事件-----------------
 

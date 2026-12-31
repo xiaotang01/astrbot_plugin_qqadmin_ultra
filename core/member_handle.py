@@ -15,8 +15,8 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
-from ..data import QQAdminDB, QQAdminGlobalList
-from ..utils import format_time, resolve_allow_ids
+from ..data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
+from ..utils import format_time
 
 # 确认清理阶段并发踢人的最大并发数
 KICK_CONCURRENCY = 8
@@ -47,9 +47,16 @@ class _Candidate:
 
 
 class MemberHandle:
-    def __init__(self, db: QQAdminDB, global_list: QQAdminGlobalList):
+    def __init__(
+        self,
+        db: QQAdminDB,
+        global_list: QQAdminGlobalList,
+        list_ops: QQAdminListOps | None = None,
+    ):
         self.db = db
         self.global_list = global_list
+        # 清理群友跳过白名单与进群审核共用同一套“全局优先 + 跟随主群归属”规则
+        self.list_ops = list_ops or QQAdminListOps(None, db, global_list)
         self._clear_locks: dict[str, asyncio.Lock] = {}
 
     # ============================== 通用 ==============================
@@ -132,7 +139,7 @@ class MemberHandle:
         """去掉白名单成员，返回剩余候选与跳过数量"""
         if not await self.db.get(group_id, "clear_skip_allow", True):
             return candidates, 0
-        allow_ids = {str(uid) for uid in await resolve_allow_ids(self.db, self.global_list, group_id)}
+        allow_ids = {str(uid) for uid in await self.list_ops.resolve_allow(group_id)}
         kept = [c for c in candidates if c.user_id not in allow_ids]
         return kept, len(candidates) - len(kept)
 

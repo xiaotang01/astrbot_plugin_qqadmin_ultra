@@ -18,7 +18,7 @@ from astrbot.api.web import request as web_request
 from .config import PluginConfig
 from .core.banpro import BanproHandle
 from .core.join.state import JoinState
-from .data import QQAdminDB, QQAdminGlobalList
+from .data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
 from .group_cache import QQGroupInfoCache
 from .page_service import QQAdminPageService
 
@@ -37,9 +37,12 @@ class QQAdminWebController:
         global_list: QQAdminGlobalList,
         banpro: BanproHandle,
         join_state: JoinState | None = None,
+        list_ops: QQAdminListOps | None = None,
     ):
         self.context = context
-        self.service = QQAdminPageService(cfg, db, group_cache, global_list, banpro, join_state, context)
+        self.service = QQAdminPageService(
+            cfg, db, group_cache, global_list, banpro, join_state, context, list_ops
+        )
 
     def register_routes(self) -> None:
         routes = [

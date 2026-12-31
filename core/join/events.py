@@ -1,3 +1,5 @@
+import time
+
 from aiocqhttp import CQHttp
 from astrbot.api import logger
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
@@ -5,15 +7,43 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 from ...config import PluginConfig
-from ...data import QQAdminDB, QQAdminGlobalList
+from ...data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
 from ...utils import (
     extract_message_id,
     get_nickname,
     parse_cq_to_chain,
-    resolve_allow_ids,
 )
 from .review import JoinReviewer
 from .state import JoinState
+
+
+def _nonneg_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def leave_block_grace_seconds(hours, minutes, seconds) -> int:
+    """退群拉黑宽限总秒数：时/分/秒分别取非负整数相加；0 表示退群立即拉黑。"""
+    return _nonneg_int(hours) * 3600 + _nonneg_int(minutes) * 60 + _nonneg_int(seconds)
+
+
+def format_duration(seconds: int) -> str:
+    """把秒数格式化为“X小时Y分钟Z秒”，用于退群通知。"""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours}小时")
+    if minutes:
+        parts.append(f"{minutes}分钟")
+    if secs or not parts:
+        parts.append(f"{secs}秒")
+    return "".join(parts)
 
 
 class JoinEvents:
@@ -27,6 +57,7 @@ class JoinEvents:
         group_cache,
         state: JoinState,
         reviewer: JoinReviewer,
+        list_ops: QQAdminListOps | None = None,
     ):
         self.cfg = config
         self.db = db
@@ -34,6 +65,7 @@ class JoinEvents:
         self._group_cache = group_cache
         self.state = state
         self.reviewer = reviewer
+        self.list_ops = list_ops or QQAdminListOps(config, db, global_list)
 
     async def _get_group_name(self, gid: str) -> str:
         if self._group_cache:
@@ -248,17 +280,31 @@ class JoinEvents:
             )
 
     async def _on_leave(self, event: AiocqhttpMessageEvent, gid: str, uid: str):
-        should_block = await self.db.get(gid, "leave_block", False)
-        should_notify = await self.db.get(gid, "leave_notify", False)
+        owner = self.list_ops.owner_of(gid)
+        should_block = bool(await self.db.get(owner, "leave_block", False))
+        should_notify = bool(await self.db.get(owner, "leave_notify", False))
+        did_block = False
+        skipped_by_grace = False
+        grace_seconds = 0
         if should_block:
-            allow_ids = await resolve_allow_ids(self.db, self.global_list, gid)
+            allow_ids = await self.list_ops.resolve_allow(gid)
             if uid not in allow_ids:
-                await self.reviewer.add_to_block(gid, uid)
-                did_block = True
-            else:
-                did_block = False
-        else:
-            did_block = False
+                grace_seconds = leave_block_grace_seconds(
+                    await self.db.get(owner, "leave_block_after_hours", 0),
+                    await self.db.get(owner, "leave_block_after_minutes", 0),
+                    await self.db.get(owner, "leave_block_after_seconds", 0),
+                )
+                joined_at = self.state.join_time(gid, uid)
+                stayed = (time.time() - joined_at) if joined_at is not None else None
+                # 宽限为 0：退群立即拉黑；宽限 > 0：入群已满宽限才退群则不拉黑。
+                # 没有入群时间记录（无法确认已满宽限）时保持旧行为，照常拉黑。
+                if grace_seconds > 0 and stayed is not None and stayed >= grace_seconds:
+                    skipped_by_grace = True
+                else:
+                    await self.reviewer.add_to_block(gid, uid)
+                    did_block = True
+        # 退群后清掉入群时间，下次进群会重新记录
+        self.state.drop_join_time(gid, uid)
         if should_notify:
             nickname = await get_nickname(event, uid)
             # 昵称取不到时 get_nickname 会回退成 QQ 号，此时不再重复拼一次 (QQ号)
@@ -268,9 +314,13 @@ class JoinEvents:
                 msg = f"{uid} 主动退群了"
             if did_block:
                 msg += "，已拉黑"
+            elif skipped_by_grace:
+                msg += f"，进群已满{format_duration(grace_seconds)}，未拉黑"
             await event.send(event.plain_result(msg))
 
     async def _on_increase(self, event: AiocqhttpMessageEvent, gid: str, uid: str, client):
+        # 记录入群时间，供退群拉黑宽限判定（跟随主群时按本群实际入群时间记录）
+        self.state.record_join(gid, uid)
         # 有人进群（含站外直接审批）：对账清除其待审批登记，待审核计数不再占位
         self.state.drop_pending(lambda k, r: r.get("gid") == gid and r.get("uid") == uid)
         # 进群欢迎

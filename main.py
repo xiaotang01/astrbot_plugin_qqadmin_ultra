@@ -33,7 +33,7 @@ from .core import (
     NoticeHandle,
     RecallHandle,
 )
-from .data import QQAdminDB, QQAdminGlobalList
+from .data import QQAdminDB, QQAdminGlobalList, QQAdminListOps
 from .group_cache import QQGroupInfoCache
 from .permission import (
     llm_guarded_for,
@@ -53,16 +53,25 @@ class QQAdminPlugin(Star):
         self.db.default_cfg = self.cfg.build_group_default_config()
         self.group_cache = QQGroupInfoCache(context, self.db)
         self.global_list = QQAdminGlobalList(self.cfg.data_dir)
-        self.normal = NormalHandle(self.cfg, self.db, self.global_list)
+        # 名单合并/优先级/跟随主群写入的唯一实现，命令、进群审核、退群拉黑与面板共用
+        self.list_ops = QQAdminListOps(self.cfg, self.db, self.global_list)
+        self.normal = NormalHandle(self.cfg, self.db, self.global_list, self.list_ops)
         self.recall = RecallHandle()
         self.notice = NoticeHandle(self.cfg)
         self.banpro = BanproHandle(self.cfg, self.db)
-        self.join = JoinHandle(self.cfg, self.db, self.global_list, self.group_cache)
-        self.member = MemberHandle(self.db, self.global_list)
+        self.join = JoinHandle(self.cfg, self.db, self.global_list, self.group_cache, self.list_ops)
+        self.member = MemberHandle(self.db, self.global_list, self.list_ops)
         self.file = FileHandle(self.cfg)
         self.curfew = CurfewHandle(self.context, self.cfg)
         self.web = QQAdminWebController(
-            context, self.cfg, self.db, self.group_cache, self.global_list, self.banpro, self.join.state
+            context,
+            self.cfg,
+            self.db,
+            self.group_cache,
+            self.global_list,
+            self.banpro,
+            self.join.state,
+            self.list_ops,
         )
         self.web.register_routes()
         self._bg_tasks: set[asyncio.Task] = set()
@@ -142,10 +151,10 @@ class QQAdminPlugin(Star):
         if result := await self.normal.set_group_kick(event):
             yield event.plain_result(result)
 
-    @filter.command("群拉黑")
+    @filter.command("群拉黑", alias={"拉黑"})
     @perm_required_for("set_group_block")
     async def set_group_block(self, event: AiocqhttpMessageEvent):
-        """群拉黑@群友"""
+        """群拉黑/拉黑 @群友 或 QQ号 [全局]，踢出并写入黑名单"""
         if result := await self.normal.set_group_block(event):
             yield event.plain_result(result)
 
@@ -447,13 +456,17 @@ class QQAdminPlugin(Star):
         self,
         event: AiocqhttpMessageEvent,
         target_id: int,
+        list_name: str = "",
     ):
         """
-        将指定用户踢出当前群聊并加入群黑名单(危险操作，本工具已强制鉴权)。
+        将指定用户踢出当前群聊并加入黑名单(危险操作，本工具已强制鉴权)。
         Args:
             target_id(number): 要踢出并拉黑的用户QQ。
+            list_name(string): 可选，填写“全局”则加入全局黑名单；留空时只加入当前群黑名单（跟随主群时为主群黑名单），不会写入全局黑名单。
         """
-        return await self.normal.set_group_block(event, target_id=target_id)
+        return await self.normal.set_group_block(
+            event, target_id=target_id, list_name=list_name, programmatic=True
+        )
 
     @filter.llm_tool()
     @llm_guarded_for("llm_set_essence_msg")

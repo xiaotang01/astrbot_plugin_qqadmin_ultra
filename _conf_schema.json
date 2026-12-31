@@ -166,13 +166,13 @@
       },
       "use_global_allow": {
         "description": "全局白名单",
-        "hint": "开启后，使用全局白名单（JSON文件）替代进群白名单",
+        "hint": "开启后，先识别全局白名单（JSON文件），再识别本群白名单；同一账号同时出现在两边时自动合并到全局白名单。向本群白名单添加已在全局白名单的账号会被拦截并提示无需重复添加",
         "type": "bool",
         "default": false
       },
       "use_global_block": {
         "description": "全局黑名单",
-        "hint": "开启后，使用全局黑名单（JSON文件）替代进群黑名单，自动拉黑操作也将写入全局黑名单",
+        "hint": "开启后，先识别全局黑名单（JSON文件），再识别本群黑名单；同一账号同时出现在两边时自动合并到全局黑名单。向本群黑名单添加已在全局黑名单的账号会被拦截并提示无需重复添加。自动拉黑（退群/审核/拉黑不填名单名）始终只写入本群黑名单，不受此开关影响",
         "type": "bool",
         "default": false
       },
@@ -201,9 +201,42 @@
       },
       "leave_block": {
         "description": "退群拉黑",
-        "hint": "当用户主动退群时，自动拉黑（即添加到进群黑名单）",
+        "hint": "当用户主动退群时，自动拉黑（仅写入本群黑名单，不写全局黑名单；白名单成员不会被拉黑）",
         "type": "bool",
         "default": false
+      },
+      "leave_block_after_hours": {
+        "description": "退群拉黑宽限·时",
+        "hint": "入群满“时+分+秒”设置的时长后再退群，不再自动拉黑；三项全为 0 表示退群立即拉黑。没有入群时间记录（例如功能开启前就已在群）的成员按旧行为拉黑",
+        "type": "int",
+        "slider": {
+          "min": 0,
+          "max": 720,
+          "step": 1
+        },
+        "default": 0
+      },
+      "leave_block_after_minutes": {
+        "description": "退群拉黑宽限·分",
+        "hint": "入群满“时+分+秒”设置的时长后再退群，不再自动拉黑；0-59 分钟，三项全为 0 表示退群立即拉黑",
+        "type": "int",
+        "slider": {
+          "min": 0,
+          "max": 59,
+          "step": 1
+        },
+        "default": 0
+      },
+      "leave_block_after_seconds": {
+        "description": "退群拉黑宽限·秒",
+        "hint": "入群满“时+分+秒”设置的时长后再退群，不再自动拉黑；0-59 秒，三项全为 0 表示退群立即拉黑",
+        "type": "int",
+        "slider": {
+          "min": 0,
+          "max": 59,
+          "step": 1
+        },
+        "default": 0
       },
       "builtin_ban": {
         "description": "全局禁词",
@@ -625,7 +658,7 @@
         ]
       },
       "黑白名单": {
-        "description": "名单命中直接通过或拒绝，可切换使用全局名单",
+        "description": "名单命中直接通过或拒绝；开启全局名单后全局优先，再识别当前群名单",
         "type": "list",
         "default": [
           "allow_ids",
@@ -635,13 +668,16 @@
         ]
       },
       "欢迎与退群": {
-        "description": "新成员欢迎与禁言、主动退群通知与拉黑",
+        "description": "新成员欢迎与禁言、主动退群通知与拉黑，可设置入群多久后正常退群不再拉黑",
         "type": "list",
         "default": [
           "join_welcome",
           "join_ban_time",
           "leave_notify",
-          "leave_block"
+          "leave_block",
+          "leave_block_after_hours",
+          "leave_block_after_minutes",
+          "leave_block_after_seconds"
         ]
       },
       "违禁词管理": {

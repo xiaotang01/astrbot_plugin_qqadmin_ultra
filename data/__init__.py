@@ -8,10 +8,13 @@
 - 读：all/get/get_group_snapshot（快照自动补齐新增字段并写回）；
   写：set/replace_group/add；删：delete_group/follow_default。
 
-子模块：group_db.QQAdminDB / global_list.QQAdminGlobalList。
+子模块：
+- group_db.QQAdminDB / global_list.QQAdminGlobalList：原配置与全局名单。
+- list_ops.QQAdminListOps：全局/群名单合并、优先级、跟随主群写入与同步规则的唯一实现。
 """
 
 from .global_list import QQAdminGlobalList
 from .group_db import QQAdminDB
+from .list_ops import QQAdminListOps
 
-__all__ = ["QQAdminDB", "QQAdminGlobalList"]
+__all__ = ["QQAdminDB", "QQAdminGlobalList", "QQAdminListOps"]
